@@ -1,0 +1,9 @@
+include README.md
+include LICENSE
+include METHOD.md
+include REPRODUCING_LOCBENCH.md
+recursive-include configs *.yaml
+recursive-include examples *.md *.jsonl
+recursive-include scripts *.py *.sh
+recursive-include src/reponav/config *.md *.yaml
+recursive-include tests *.py

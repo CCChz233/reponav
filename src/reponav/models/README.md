@@ -1,0 +1,8 @@
+# LM interfaces
+
+* [Default] `litellm_model.py` - Wrapper for [Litellm](https://github.com/BerriAI/litellm) models
+   (should support most of all models).
+* `anthropic.py` - Anthropic models have some special needs, so we have a separate interface for them (mostly a wrapper around `litellm_model.py`)
+* `portkey_model.py` - Support models via [Portkey](https://github.com/Portkey-AI/portkey-ai).
+   Note: Tracks token usage only; cost is not calculated at runtime.
+* `requesty_model.py` - Support models via [Requesty](https://www.requesty.ai/).

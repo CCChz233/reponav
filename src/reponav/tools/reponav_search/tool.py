@@ -1,0 +1,1507 @@
+"""reponav_search tool implementation (file-level RepoNav, no snippets)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from reponav.tools.base import ToolResult
+from reponav.tools.code_search.chunkers import Chunk, SlidingChunker
+from reponav.tools.reponav_search.navigation import (
+    build_focused_tree,
+    build_reverse_deps,
+    build_reverse_graph,
+    extract_call_graph,
+    find_cross_file_deps,
+    format_call_relations,
+)
+from reponav.tools.list_symbols import ListSymbolsTool
+
+_INDEX_VERSION = "reponav_v1"
+
+_EXT_LANGUAGE = {
+    ".py": "python",
+    ".js": "javascript",
+    ".ts": "typescript",
+    ".java": "java",
+    ".go": "go",
+    ".rs": "rust",
+    ".cpp": "cpp",
+    ".c": "c",
+    ".hpp": "cpp",
+    ".h": "c",
+}
+
+
+def _parse_int(value: Any, *, name: str, default: int, min_value: int, max_value: int) -> int:
+    parsed = value if value is not None else default
+    if isinstance(parsed, str):
+        try:
+            parsed = int(parsed)
+        except ValueError as exc:
+            raise ValueError(f"{name} must be an integer") from exc
+    if not isinstance(parsed, int):
+        raise ValueError(f"{name} must be an integer")
+    if parsed < min_value or parsed > max_value:
+        raise ValueError(f"{name} must be between {min_value} and {max_value}")
+    return parsed
+
+
+@dataclass
+class RepoNavSearchArgs:
+    query: str
+    topk_files: int = 15
+    topk_blocks: int = 80
+    filters: str | None = None
+
+    @classmethod
+    def from_raw(cls, raw: dict[str, Any]) -> RepoNavSearchArgs:
+        query = raw.get("query")
+        if not query or not str(query).strip():
+            raise ValueError("query cannot be empty")
+        topk_files = _parse_int(
+            raw.get("topk-files", raw.get("topk_files")),
+            name="topk-files",
+            default=15,
+            min_value=1,
+            max_value=100,
+        )
+        topk_blocks = _parse_int(
+            raw.get("topk-blocks", raw.get("topk_blocks")),
+            name="topk-blocks",
+            default=80,
+            min_value=10,
+            max_value=500,
+        )
+        filters = raw.get("filters")
+        return cls(
+            query=str(query).strip(),
+            topk_files=topk_files,
+            topk_blocks=topk_blocks,
+            filters=str(filters) if filters else None,
+        )
+
+
+@dataclass
+class RepoNavSearchConfig:
+    chunker: str = "sliding"
+    chunk_size: int = 800
+    overlap: int = 200
+    embedding_provider: str = "local"
+    embedding_model: str = ""
+    embedding_batch_size: int = 64
+    embedding_max_length: int = 4096
+    embedding_device: str = "cpu"
+    trust_remote_code: bool = False
+    index_root: str = "~/.cache/reponav/indexes"
+    max_file_size: int = 512 * 1024
+    aggregation: str = "hybrid"
+    aggregation_alpha: float = 0.5
+    # strict: include repo_fingerprint(path-sensitive) in compatibility check
+    # static: ignore repo_fingerprint and focus on repo slug/commit/config compatibility
+    index_validation_mode: str = "strict"
+    # auto: rebuild index on miss/incompatible
+    # read_only: require compatible prebuilt index, never rebuild
+    index_build_policy: str = "read_only"
+    # Parse compact structure for top-N candidates, then expand top-N in the initial scaffold.
+    auto_skeleton_enabled: bool = True
+    auto_skeleton_parse_topn: int = 5
+    auto_skeleton_topn: int = 3
+    auto_skeleton_budget_chars: int = 4000
+    auto_skeleton_max_imports_per_file: int = 6
+    auto_skeleton_max_symbols_per_file: int = 14
+    auto_skeleton_include_signature: bool = False
+    auto_skeleton_query_aware: bool = True
+    # Output formatter style: legacy | tree_v2
+    reponav_output_style: str = "legacy"
+    # Number of [CANDIDATE_TARGETS] to expose in tree_v2 mode.
+    candidate_targets_topn: int = 4
+
+    @classmethod
+    def from_dict(cls, config: dict[str, Any]) -> RepoNavSearchConfig:
+        normalized = dict(config)
+        legacy_topn = normalized.pop("coverage_candidates_topn", None)
+        if legacy_topn is not None and "candidate_targets_topn" not in normalized:
+            normalized["candidate_targets_topn"] = legacy_topn
+        return cls(**normalized)
+
+
+class LocalEmbedder:
+    def __init__(
+        self,
+        model_name: str,
+        *,
+        batch_size: int,
+        max_length: int,
+        device: str,
+        trust_remote_code: bool,
+    ):
+        self.model_name = model_name
+        self.batch_size = batch_size
+        self.max_length = max_length
+        self.device = device
+        self.trust_remote_code = trust_remote_code
+        self._torch = None
+        self._tokenizer = None
+        self._model = None
+
+    def _ensure_model(self):
+        if self._model is not None:
+            return
+        try:
+            import torch
+            from transformers import AutoModel, AutoTokenizer
+        except ImportError as exc:
+            raise RuntimeError("reponav_search requires torch + transformers for local embeddings") from exc
+
+        self._torch = torch
+        device = self.device
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = device
+
+        self._tokenizer = AutoTokenizer.from_pretrained(
+            self.model_name,
+            trust_remote_code=self.trust_remote_code,
+        )
+        self._model = AutoModel.from_pretrained(
+            self.model_name,
+            trust_remote_code=self.trust_remote_code,
+        ).to(device)
+        self._model.eval()
+
+    def embed(self, texts: list[str]):
+        self._ensure_model()
+        torch = self._torch
+        tokenizer = self._tokenizer
+        model = self._model
+        device = self.device
+
+        max_length = self.max_length
+
+        class TextDataset(torch.utils.data.Dataset):
+            def __init__(self, items: list[str]):
+                self.items = items
+
+            def __len__(self):
+                return len(self.items)
+
+            def __getitem__(self, idx: int):
+                encoded = tokenizer(
+                    self.items[idx],
+                    truncation=True,
+                    max_length=max_length,
+                    padding="max_length",
+                    return_tensors="pt",
+                )
+                return encoded["input_ids"].squeeze(0), encoded["attention_mask"].squeeze(0)
+
+        dataset = TextDataset(texts)
+        loader = torch.utils.data.DataLoader(dataset, batch_size=self.batch_size, shuffle=False, num_workers=0)
+
+        outputs = []
+        with torch.no_grad():
+            for input_ids, attn_mask in loader:
+                input_ids = input_ids.to(device)
+                attn_mask = attn_mask.to(device)
+                model_out = model(input_ids=input_ids, attention_mask=attn_mask)
+                token_embeddings = model_out[0]
+                sent_emb = token_embeddings[:, 0]
+                sent_emb = torch.nn.functional.normalize(sent_emb, p=2, dim=1)
+                outputs.append(sent_emb.cpu())
+        return torch.cat(outputs, dim=0)
+
+
+@dataclass
+class FilterSpec:
+    languages: set[str]
+    paths: list[str]
+
+
+def parse_filters(filters: str | None) -> FilterSpec:
+    if not filters:
+        return FilterSpec(languages=set(), paths=[])
+    languages: set[str] = set()
+    paths: list[str] = []
+    for token in filters.split():
+        if ":" not in token:
+            continue
+        key, value = token.split(":", 1)
+        if not value:
+            continue
+        if key == "lang":
+            languages.add(value.lower())
+        elif key == "path":
+            paths.append(value)
+    return FilterSpec(languages=languages, paths=paths)
+
+
+def matches_filters(meta: dict[str, Any], spec: FilterSpec) -> bool:
+    language = (meta.get("language") or "").lower()
+    if not language:
+        file_path = str(meta.get("file_path") or "")
+        language = _EXT_LANGUAGE.get(Path(file_path).suffix.lower(), "")
+    if spec.languages:
+        if language not in spec.languages:
+            return False
+    if spec.paths:
+        path = meta.get("file_path", "")
+        if not all(part in path for part in spec.paths):
+            return False
+    return True
+
+
+def sanitize_id(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", value)
+
+
+class FileRepoNavIndex:
+    def __init__(self, embeddings, metadata: list[dict[str, Any]], meta: dict[str, Any]):
+        self.embeddings = embeddings
+        self.metadata = metadata
+        self.meta = meta
+
+    def search_blocks(self, query_vec, *, topk: int, filters: FilterSpec):
+        torch = __import__("torch")
+        if not self.metadata:
+            return []
+        indices = [idx for idx, meta in enumerate(self.metadata) if matches_filters(meta, filters)]
+        if not indices:
+            return []
+        emb = self.embeddings[indices]
+        scores = torch.matmul(emb, query_vec)
+        k = min(topk, scores.numel())
+        values, top_idx = torch.topk(scores, k)
+        results = []
+        for score, local_idx in zip(values.tolist(), top_idx.tolist()):
+            meta = self.metadata[indices[local_idx]]
+            results.append((float(score), meta))
+        return results
+
+
+class RepoNavSearchTool:
+    name = "reponav_search"
+    description = "Semantic file-level RepoNav search without returning code snippets"
+
+    def __init__(self, config: dict[str, Any]):
+        self.config = RepoNavSearchConfig.from_dict(config)
+        if not self.config.embedding_model:
+            raise ValueError("embedding_model must be set for reponav_search")
+        if self.config.chunker != "sliding":
+            raise ValueError(f"Unsupported chunker: {self.config.chunker}")
+        if self.config.aggregation not in {"hybrid", "max", "sum"}:
+            raise ValueError("aggregation must be one of: hybrid, max, sum")
+        self.config.aggregation_alpha = float(self.config.aggregation_alpha)
+        if not 0.0 <= self.config.aggregation_alpha <= 1.0:
+            raise ValueError("aggregation_alpha must be between 0.0 and 1.0")
+        if self.config.index_validation_mode not in {"strict", "static"}:
+            raise ValueError("index_validation_mode must be one of: strict, static")
+        if self.config.index_build_policy not in {"auto", "read_only"}:
+            raise ValueError("index_build_policy must be one of: auto, read_only")
+        if not 0 <= int(self.config.auto_skeleton_parse_topn) <= 20:
+            raise ValueError("auto_skeleton_parse_topn must be between 0 and 20")
+        if not 0 <= int(self.config.auto_skeleton_topn) <= 20:
+            raise ValueError("auto_skeleton_topn must be between 0 and 20")
+        if not 0 <= int(self.config.auto_skeleton_budget_chars) <= 20000:
+            raise ValueError("auto_skeleton_budget_chars must be between 0 and 20000")
+        if not 0 <= int(self.config.auto_skeleton_max_imports_per_file) <= 200:
+            raise ValueError("auto_skeleton_max_imports_per_file must be between 0 and 200")
+        if not 0 <= int(self.config.auto_skeleton_max_symbols_per_file) <= 500:
+            raise ValueError("auto_skeleton_max_symbols_per_file must be between 0 and 500")
+        if self.config.reponav_output_style not in {"legacy", "tree_v2"}:
+            raise ValueError("reponav_output_style must be one of: legacy, tree_v2")
+        if not 3 <= int(self.config.candidate_targets_topn) <= 5:
+            raise ValueError("candidate_targets_topn must be between 3 and 5")
+        self.index_root = Path(self.config.index_root).expanduser().resolve()
+        self.chunker = SlidingChunker(self.config.chunk_size, self.config.overlap)
+        self.embedder = self._build_embedder()
+        self.list_symbols_tool = ListSymbolsTool({"max_file_size": self.config.max_file_size})
+        self._index_cache: dict[tuple[Path, str], FileRepoNavIndex] = {}
+        self._lock = threading.Lock()
+
+    def _build_embedder(self):
+        provider = self.config.embedding_provider
+        if provider != "local":
+            raise ValueError(f"Unsupported embedding_provider: {provider}")
+        return LocalEmbedder(
+            self.config.embedding_model,
+            batch_size=self.config.embedding_batch_size,
+            max_length=self.config.embedding_max_length,
+            device=self.config.embedding_device,
+            trust_remote_code=self.config.trust_remote_code,
+        )
+
+    def run(self, args: dict[str, Any], context: dict[str, Any]) -> ToolResult:
+        try:
+            with self._lock:
+                parsed = RepoNavSearchArgs.from_raw(args)
+                repo_path = Path(context["repo_path"])
+                repo_dir = str(context.get("repo_dir") or "")
+                repo_slug = str(context.get("repo_slug") or repo_dir)
+                base_commit = str(context.get("base_commit", "HEAD"))
+                repo_fingerprint = self._repo_fingerprint(repo_path)
+
+                index, index_debug = self._get_or_build_index(
+                    repo_path=repo_path,
+                    repo_dir=repo_dir,
+                    repo_slug=repo_slug,
+                    commit=base_commit,
+                    repo_fingerprint=repo_fingerprint,
+                )
+                query_vec = self.embedder.embed([parsed.query])[0]
+                filters = parse_filters(parsed.filters)
+                blocks = index.search_blocks(query_vec, topk=parsed.topk_blocks, filters=filters)
+                ranked = self._rank_files(blocks, repo_path, repo_dir)
+                repo_root = repo_path.resolve()
+                existing_only = [item for item in ranked if self._candidate_exists(repo_root, item["path"])]
+                structured = existing_only[: parsed.topk_files]
+                auto_skeleton = self._build_auto_skeleton(query=parsed.query, repo_root=repo_root, results=structured)
+                formatted = self._format_results(parsed.query, structured, auto_skeleton=auto_skeleton)
+
+                data = {
+                    "query": parsed.query,
+                    "topk_files": parsed.topk_files,
+                    "topk_blocks": parsed.topk_blocks,
+                    "returned": len(structured),
+                    "returned_before_exists_filter": len(ranked),
+                    "results": structured,
+                    "metadata": index.meta,
+                    "repo_slug": repo_slug,
+                    "base_commit": base_commit,
+                    "index_status": index_debug.get("index_status"),
+                    "index_compat_reason": index_debug.get("compat_reason"),
+                    "index_dir": index_debug.get("index_dir"),
+                    "index_validation_mode": self.config.index_validation_mode,
+                    "index_build_policy": self.config.index_build_policy,
+                    "aggregation": self.config.aggregation,
+                    "aggregation_alpha": self.config.aggregation_alpha,
+                    "auto_skeleton_enabled": bool(auto_skeleton.get("enabled")),
+                    "auto_skeleton_parse_topn": int(auto_skeleton.get("parse_topn", 0)),
+                    "auto_skeleton_topn": int(auto_skeleton.get("topn", 0)),
+                    "auto_skeleton_budget_chars": int(auto_skeleton.get("budget_chars", 0)),
+                    "auto_skeleton_truncated": bool(auto_skeleton.get("truncated", False)),
+                    "auto_skeleton_files": auto_skeleton.get("files", []),
+                    "reponav_output_style": self.config.reponav_output_style,
+                    "candidate_targets_topn": int(self.config.candidate_targets_topn),
+                }
+                return ToolResult(success=True, data=data, output=formatted, returncode=0)
+        except ValueError:
+            raise
+        except Exception as exc:
+            return ToolResult(success=False, data={}, output=str(exc), error=str(exc), returncode=1)
+
+    def _normalize_result_path(self, raw_path: str, repo_path: Path, repo_dir: str) -> str:
+        if not raw_path:
+            return raw_path
+        path = Path(raw_path)
+        if not path.is_absolute():
+            return path.as_posix()
+        try:
+            return path.relative_to(repo_path).as_posix()
+        except ValueError:
+            pass
+        parts = path.parts
+        if repo_dir in parts:
+            idx = parts.index(repo_dir)
+            rel_parts = parts[idx + 1 :]
+            if rel_parts:
+                return Path(*rel_parts).as_posix()
+        return path.as_posix()
+
+    def _aggregate_score(self, scores: list[float]) -> float:
+        if not scores:
+            return 0.0
+        if self.config.aggregation == "max":
+            return max(scores)
+        if self.config.aggregation == "sum":
+            return sum(scores)
+        sorted_scores = sorted(scores, reverse=True)
+        top3 = sorted_scores[:3]
+        alpha = float(self.config.aggregation_alpha)
+        return alpha * sorted_scores[0] + (1.0 - alpha) * (sum(top3) / len(top3))
+
+    def _rank_files(self, blocks: list[tuple[float, dict[str, Any]]], repo_path: Path, repo_dir: str) -> list[dict[str, Any]]:
+        by_file: dict[str, dict[str, Any]] = {}
+        for score, meta in blocks:
+            file_path = self._normalize_result_path(meta.get("file_path", ""), repo_path, repo_dir)
+            if not file_path:
+                continue
+            entry = by_file.setdefault(file_path, {"scores": [], "language": meta.get("language")})
+            entry["scores"].append(float(score))
+            if not entry.get("language") and meta.get("language"):
+                entry["language"] = meta.get("language")
+
+        ranked: list[dict[str, Any]] = []
+        for file_path, data in by_file.items():
+            scores = data["scores"]
+            ranked.append(
+                {
+                    "path": file_path,
+                    "score": self._aggregate_score(scores),
+                    "evidence_count": len(scores),
+                    "language": data.get("language"),
+                }
+            )
+        ranked.sort(key=lambda item: (item["score"], item["evidence_count"]), reverse=True)
+        return ranked
+
+    def _format_results(self, query: str, results: list[dict[str, Any]], *, auto_skeleton: dict[str, Any]) -> str:
+        if self.config.reponav_output_style == "tree_v2":
+            return self._format_results_tree_v2(query, results, auto_skeleton=auto_skeleton)
+        return self._format_results_legacy(query, results, auto_skeleton=auto_skeleton)
+
+    def _format_results_legacy(self, query: str, results: list[dict[str, Any]], *, auto_skeleton: dict[str, Any]) -> str:
+        lines = [f'Found {len(results)} candidate files for "{query}":', ""]
+        for idx, item in enumerate(results, start=1):
+            lines.append(
+                f"{idx}. {item['path']} (score: {item['score']:.2f}, evidence: {item['evidence_count']})"
+            )
+
+        directory_tree = auto_skeleton.get("directory_tree", "")
+        cross_deps = auto_skeleton.get("cross_file_deps", {})
+        if directory_tree:
+            lines.extend(["", "-- Directory Context --", directory_tree])
+        if cross_deps:
+            lines.extend(["", "-- File Dependencies --"])
+            for src, dsts in cross_deps.items():
+                lines.append(f"  {src} -> imports from -> {', '.join(dsts)}")
+
+        files = [item for item in auto_skeleton.get("files", []) if item.get("expanded", True)]
+        if auto_skeleton.get("enabled") and files:
+            parse_topn = int(auto_skeleton.get("parse_topn", len(files)) or len(files))
+            lines.extend(
+                ["", f"Auto skeleton (Top-{len(files)} expanded, parsed Top-{parse_topn}, no code body):"]
+            )
+            for item in files:
+                lines.append(f"[{item['rank']}] {item['path']}")
+                cg = item.get("call_graph", {})
+                rg = item.get("reverse_graph", {})
+                lines.append("Anchors:")
+                anchor_items = item.get("anchors_items", [])
+                anchor_names = item.get("anchor_names", [])
+                if isinstance(anchor_items, list) and anchor_items:
+                    for i, text in enumerate(anchor_items):
+                        lines.append(f"    - {text}")
+                        if i < len(anchor_names) and anchor_names[i]:
+                            rel = format_call_relations(anchor_names[i], cg, rg)
+                            if rel:
+                                lines.append(f"      {rel}")
+                else:
+                    anchors_preview = item.get("anchors_preview", "")
+                    lines.append(f"    - {anchors_preview or '-'}")
+
+                lines.append("Context Glimpse:")
+                glimpse_items = item.get("context_glimpse_items", [])
+                glimpse_names = item.get("context_glimpse_names", [])
+                if isinstance(glimpse_items, list) and glimpse_items:
+                    for i, text in enumerate(glimpse_items):
+                        lines.append(f"    - {text}")
+                        if i < len(glimpse_names) and glimpse_names[i]:
+                            rel = format_call_relations(glimpse_names[i], cg, rg)
+                            if rel:
+                                lines.append(f"      {rel}")
+                else:
+                    context_glimpse_preview = item.get("context_glimpse_preview", "")
+                    lines.append(f"    - {context_glimpse_preview or '-'}")
+                lines.append(
+                    "Folded: "
+                    f"symbols={int(item.get('folded_symbols_count', 0))}, "
+                    f"imports={int(item.get('folded_imports_count', 0))} "
+                    f"(use `@tool list_symbols --file \"{item['path']}\"` to expand)"
+                )
+                primary_anchor = item.get("primary_anchor", {})
+                if isinstance(primary_anchor, dict) and primary_anchor.get("start") and primary_anchor.get("end"):
+                    start = int(primary_anchor["start"])
+                    end = int(primary_anchor["end"])
+                    lines.append(f"Next: sed -n '{start},{end}p' {item['path']}")
+                else:
+                    lines.append(f"Next: @tool list_symbols --file \"{item['path']}\"")
+                if item.get("error"):
+                    lines.append(f"skeleton_error: {item['error']}")
+                lines.append("")
+
+            lines.extend(
+                [
+                    "Next-Step Playbook:",
+                    "1) Anchor First: If you see anchors, read that exact range first with `sed -n 'Lstart,Lendp' <path>`.",
+                    "2) Expand When Needed: If anchors are '-' or still ambiguous, call `@tool list_symbols --file <path>` and then read one chosen range with `sed`.",
+                    (
+                        f"3) Re-query If Needed: If Top-{len(files)} still looks wrong, refine the query and call `reponav_search` again."
+                    ),
+                    "",
+                    "Tip: Final submission is safer after the target file has been inspected via bash read or list_symbols expansion.",
+                ]
+            )
+        return "\n".join(lines).strip()
+
+    def _format_results_tree_v2(self, query: str, results: list[dict[str, Any]], *, auto_skeleton: dict[str, Any]) -> str:
+        if not results:
+            return f'No candidate files found for "{query}".'
+
+        files = auto_skeleton.get("files", [])
+        if not auto_skeleton.get("enabled") or not isinstance(files, list) or not files:
+            return self._format_results_legacy(query, results, auto_skeleton=auto_skeleton)
+
+        file_details: dict[str, dict[str, Any]] = {}
+        for item in files:
+            path = str(item.get("path") or "")
+            if path:
+                file_details[path] = item
+
+        evidence_by_path: dict[str, int] = {}
+        score_by_path: dict[str, float] = {}
+        grouped_paths: dict[str, list[str]] = {}
+        for item in results:
+            path = str(item.get("path") or "").strip()
+            if not path:
+                continue
+            evidence_by_path[path] = int(item.get("evidence_count", 0) or 0)
+            score_by_path[path] = float(item.get("score", 0.0) or 0.0)
+            parent = Path(path).parent.as_posix()
+            dir_label = "./" if parent in {".", ""} else f"{parent}/"
+            grouped_paths.setdefault(dir_label, []).append(path)
+
+        cross_deps = auto_skeleton.get("cross_file_deps", {})
+        reverse_deps = auto_skeleton.get("reverse_cross_file_deps", {})
+        lines: list[str] = []
+
+        def edge_evidence(path: str) -> str:
+            if path in score_by_path:
+                return f"{score_by_path[path]:.2f}"
+            return str(evidence_by_path.get(path, 0))
+
+        for _, (dir_label, paths) in enumerate(grouped_paths.items(), start=1):
+            lines.append(f"[DIR] {dir_label}")
+            for file_idx, path in enumerate(paths, start=1):
+                details = file_details.get(path, {})
+                lines.append(f"  [FILE] {path} (evidence: {evidence_by_path.get(path, 0)})")
+
+                sections: list[dict[str, Any]] = []
+                for dst in sorted(set(cross_deps.get(path, []))):
+                    sections.append(
+                        {
+                            "kind": "edge",
+                            "text": f"imports -> {dst} (evidence: {edge_evidence(dst)})",
+                        }
+                    )
+                for src in sorted(set(reverse_deps.get(path, []))):
+                    sections.append(
+                        {
+                            "kind": "edge",
+                            "text": f"imports-by <- {src} (evidence: {edge_evidence(src)})",
+                        }
+                    )
+
+                if details.get("expanded", True):
+                    anchors_lines: list[str] = []
+                    for anchor in details.get("anchors_entities", []):
+                        entity_id = str(anchor.get("entity_id") or "")
+                        preview = str(anchor.get("preview") or "-")
+                        anchors_lines.append(f"`{entity_id}` :: {preview}")
+                        relation = self._format_call_relations_tree(
+                            symbol_name=str(anchor.get("name") or ""),
+                            call_graph=details.get("call_graph", {}),
+                            reverse_graph=details.get("reverse_graph", {}),
+                        )
+                        if relation:
+                            anchors_lines.append(relation)
+                    if anchors_lines:
+                        sections.append({"kind": "block", "title": "[ANCHORS]", "items": anchors_lines})
+
+                    glimpse_lines = [
+                        str(item) for item in details.get("context_glimpse_lines", []) if str(item).strip()
+                    ]
+                    if glimpse_lines:
+                        sections.append({"kind": "block", "title": "[GLIMPSE]", "items": glimpse_lines})
+
+                    coverage_candidates = [
+                        str(item) for item in details.get("coverage_candidates", []) if str(item).strip()
+                    ]
+                    if coverage_candidates:
+                        coverage_title = "[CANDIDATE_TARGETS] (Top suspects based on AST & calls):"
+                        coverage_items = [f"- `{item}`" for item in coverage_candidates]
+                        coverage_items.append(
+                            ">> Hint: If the issue requires broader context or multiple edits, strictly run "
+                            "`@tool list_symbols` to harvest siblings before submitting."
+                        )
+                        sections.append(
+                            {
+                                "kind": "coverage",
+                                "title": coverage_title,
+                                "items": coverage_items,
+                            }
+                        )
+
+                if not sections:
+                    continue
+
+                for section_idx, section in enumerate(sections):
+                    is_last_section = section_idx == len(sections) - 1
+                    section_prefix = "     `-- " if is_last_section else "     |-- "
+                    child_prefix = "         " if is_last_section else "     |   "
+                    kind = section.get("kind")
+                    if kind == "edge":
+                        lines.append(f"{section_prefix}{section['text']}")
+                        continue
+                    lines.append(f"{section_prefix}{section['title']}")
+                    for item in section.get("items", []):
+                        if kind == "coverage":
+                            lines.append(f"{child_prefix}{item}")
+                        else:
+                            lines.append(f"{child_prefix}`-- {item}")
+                if file_idx < len(paths):
+                    lines.append("")
+            lines.append("")
+        return "\n".join(lines).strip()
+
+    def _build_auto_skeleton(
+        self,
+        *,
+        query: str,
+        repo_root: Path,
+        results: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        expanded_topn = int(self.config.auto_skeleton_topn)
+        parse_topn = max(expanded_topn, int(self.config.auto_skeleton_parse_topn))
+        budget_chars = int(self.config.auto_skeleton_budget_chars)
+        if not self.config.auto_skeleton_enabled or parse_topn <= 0 or budget_chars <= 0:
+            return {
+                "enabled": bool(self.config.auto_skeleton_enabled),
+                "parse_topn": parse_topn,
+                "topn": expanded_topn,
+                "budget_chars": budget_chars,
+                "files": [],
+                "truncated": False,
+            }
+
+        selected = results[:parse_topn]
+        any_truncated = len(results) > len(selected)
+        if not selected:
+            return {
+                "enabled": True,
+                "parse_topn": parse_topn,
+                "topn": expanded_topn,
+                "budget_chars": budget_chars,
+                "files": [],
+                "truncated": any_truncated,
+            }
+
+        query_tokens = self._query_tokens(query) if self.config.auto_skeleton_query_aware else set()
+        files: list[dict[str, Any]] = []
+
+        import_limit = max(0, int(self.config.auto_skeleton_max_imports_per_file))
+        symbol_limit = max(1, int(self.config.auto_skeleton_max_symbols_per_file))
+        raw_import_limit = min(1000, max(200, import_limit * 10)) if import_limit > 0 else 1000
+        raw_symbol_limit = min(2000, max(200, symbol_limit * 10))
+        anchor_limit = min(2, symbol_limit)
+        for idx, candidate in enumerate(selected, start=1):
+            path = str(candidate.get("path") or "").strip()
+            base = {
+                "rank": idx,
+                "expanded": idx <= expanded_topn,
+                "path": path,
+                "score": float(candidate.get("score", 0.0) or 0.0),
+                "evidence_count": int(candidate.get("evidence_count", 0) or 0),
+                "budget_chars": int(budget_chars),
+                "anchors_preview": "",
+                "anchors_items": [],
+                "context_glimpse_preview": "",
+                "context_glimpse_items": [],
+                "query_hits_preview": "",
+                "primary_anchor": {},
+                "anchor_count": 0,
+                "context_glimpse_count": 0,
+                "folded_imports_count": 0,
+                "folded_symbols_count": 0,
+                "import_count": 0,
+                "symbol_count": 0,
+                "anchors_entities": [],
+                "context_glimpse_entities": [],
+                "context_glimpse_lines": [],
+                "coverage_candidates": [],
+                "truncated": False,
+                "error": "",
+            }
+            if not path:
+                base["error"] = "empty_path"
+                files.append(base)
+                continue
+
+            skeleton = self.list_symbols_tool.run(
+                {
+                    "file": path,
+                    "include-signature": bool(self.config.auto_skeleton_include_signature),
+                    "max-imports": raw_import_limit,
+                    "max-symbols": raw_symbol_limit,
+                },
+                {"repo_path": str(repo_root), "allowed_files": [path]},
+            )
+            if not skeleton.success:
+                base["error"] = str(skeleton.error or skeleton.output)
+                files.append(base)
+                continue
+
+            data = skeleton.data if isinstance(skeleton.data, dict) else {}
+            imports = [str(item.get("text") or "").strip() for item in data.get("imports", []) if item.get("text")]
+            symbols = [item for item in data.get("symbols", []) if isinstance(item, dict) and item.get("name")]
+            base["import_count"] = len(imports)
+            base["symbol_count"] = len(symbols)
+
+            call_graph: dict[str, list[str]] = {}
+            full_path = repo_root / path
+            if full_path.exists() and full_path.suffix == ".py":
+                try:
+                    call_graph = extract_call_graph(full_path.read_text(encoding="utf-8", errors="replace"))
+                except (OSError, SyntaxError):
+                    pass
+            base["call_graph"] = call_graph
+            base["reverse_graph"] = build_reverse_graph(call_graph)
+
+            if query_tokens:
+                symbols.sort(key=lambda item: self._symbol_rank_key(item, query_tokens), reverse=True)
+
+            if query_tokens:
+                matched_symbols = [symbol for symbol in symbols if self._is_symbol_match(symbol, query_tokens)]
+            else:
+                matched_symbols = []
+
+            anchors = matched_symbols[:anchor_limit]
+            anchor_texts: list[str] = []
+            anchor_preview_truncated = False
+            for symbol in anchors:
+                preview_text, preview_truncated = self._format_symbol_preview_with_flag(symbol, include_doc=False)
+                anchor_texts.append(preview_text)
+                anchor_preview_truncated = anchor_preview_truncated or preview_truncated
+            base["anchors_preview"] = ", ".join(anchor_texts)
+            base["anchors_items"] = anchor_texts
+            base["query_hits_preview"] = base["anchors_preview"]
+            base["anchor_count"] = len(anchors)
+            base["anchor_names"] = [str(s.get("name", "")) for s in anchors]
+            base["anchors_entities"] = [
+                self._build_entity_payload(path=path, symbol=symbol, preview=preview)
+                for symbol, preview in zip(anchors, anchor_texts, strict=False)
+            ]
+            if anchors:
+                base["primary_anchor"] = {
+                    "name": str(anchors[0].get("name") or ""),
+                    "kind": str(anchors[0].get("kind") or ""),
+                    "start": int(anchors[0].get("start", 0) or 0),
+                    "end": int(anchors[0].get("end", 0) or 0),
+                }
+            # Elastic folding:
+            # - keep query anchors
+            # - return a tiny representative glimpse of non-anchor symbols to preserve semantic "smell"
+            if idx == 1 and not anchors:
+                context_limit = min(5, symbol_limit)
+            else:
+                context_limit = min(3, symbol_limit)
+            glimpses = self._select_context_glimpses(
+                symbols=symbols,
+                anchors=anchors,
+                query_tokens=query_tokens,
+                limit=context_limit,
+            )
+            glimpse_texts: list[str] = []
+            glimpse_preview_truncated = False
+            for symbol in glimpses:
+                preview_text, preview_truncated = self._format_symbol_preview_with_flag(symbol, include_doc=True)
+                glimpse_texts.append(preview_text)
+                glimpse_preview_truncated = glimpse_preview_truncated or preview_truncated
+            base["context_glimpse_preview"] = ", ".join(glimpse_texts)
+            base["context_glimpse_items"] = glimpse_texts
+            base["context_glimpse_count"] = len(glimpses)
+            base["context_glimpse_names"] = [str(s.get("name", "")) for s in glimpses]
+            base["context_glimpse_entities"] = [
+                self._build_entity_payload(path=path, symbol=symbol, preview=preview)
+                for symbol, preview in zip(glimpses, glimpse_texts, strict=False)
+            ]
+            base["context_glimpse_lines"] = [self._format_glimpse_line(symbol) for symbol in glimpses]
+            base["coverage_candidates"] = self._build_coverage_candidates(
+                path=path,
+                anchors=anchors,
+                glimpses=glimpses,
+                symbols=symbols,
+                call_graph=base["call_graph"],
+                reverse_graph=base["reverse_graph"],
+                limit=int(self.config.candidate_targets_topn),
+            )
+            base["folded_imports_count"] = len(imports)
+            base["folded_symbols_count"] = max(0, len(symbols) - len(anchors) - len(glimpses))
+            file_truncated = False
+            if base["import_count"] > import_limit:
+                file_truncated = True
+            if base["import_count"] >= raw_import_limit:
+                file_truncated = True
+            if base["symbol_count"] > symbol_limit:
+                file_truncated = True
+            if base["folded_symbols_count"] > 0:
+                file_truncated = True
+            if anchor_preview_truncated or glimpse_preview_truncated:
+                file_truncated = True
+            base["truncated"] = file_truncated
+            if file_truncated:
+                any_truncated = True
+            files.append(base)
+
+        file_paths = [f["path"] for f in files if f.get("path")]
+        cross_file_deps = find_cross_file_deps(repo_root, file_paths) if len(file_paths) > 1 else {}
+        reverse_cross_file_deps = build_reverse_deps(cross_file_deps)
+        directory_tree = build_focused_tree(file_paths) if file_paths else ""
+
+        return {
+            "enabled": True,
+            "parse_topn": parse_topn,
+            "topn": expanded_topn,
+            "budget_chars": budget_chars,
+            "files": files,
+            "truncated": any_truncated,
+            "directory_tree": directory_tree,
+            "cross_file_deps": cross_file_deps,
+            "reverse_cross_file_deps": reverse_cross_file_deps,
+        }
+
+    def _select_context_glimpses(
+        self,
+        *,
+        symbols: list[dict[str, Any]],
+        anchors: list[dict[str, Any]],
+        query_tokens: set[str],
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        anchor_keys = {
+            (
+                str(symbol.get("name") or ""),
+                int(symbol.get("start", 0) or 0),
+                int(symbol.get("end", 0) or 0),
+                str(symbol.get("kind") or ""),
+            )
+            for symbol in anchors
+        }
+        remaining = []
+        for symbol in symbols:
+            key = (
+                str(symbol.get("name") or ""),
+                int(symbol.get("start", 0) or 0),
+                int(symbol.get("end", 0) or 0),
+                str(symbol.get("kind") or ""),
+            )
+            if key in anchor_keys:
+                continue
+            remaining.append(symbol)
+        if not remaining:
+            return []
+
+        ranked = sorted(remaining, key=lambda item: self._symbol_rank_key(item, query_tokens), reverse=True)
+        selected: list[dict[str, Any]] = []
+        seen_kinds: set[str] = set()
+        # First pass: diverse kinds for broader semantic cues.
+        for symbol in ranked:
+            kind = str(symbol.get("kind") or "symbol")
+            if kind in seen_kinds:
+                continue
+            selected.append(symbol)
+            seen_kinds.add(kind)
+            if len(selected) >= limit:
+                return selected
+        # Second pass: fill by rank.
+        selected_keys = {
+            (
+                str(symbol.get("name") or ""),
+                int(symbol.get("start", 0) or 0),
+                int(symbol.get("end", 0) or 0),
+                str(symbol.get("kind") or ""),
+            )
+            for symbol in selected
+        }
+        for symbol in ranked:
+            key = (
+                str(symbol.get("name") or ""),
+                int(symbol.get("start", 0) or 0),
+                int(symbol.get("end", 0) or 0),
+                str(symbol.get("kind") or ""),
+            )
+            if key in selected_keys:
+                continue
+            selected.append(symbol)
+            if len(selected) >= limit:
+                break
+        return selected[:limit]
+
+    def _allocate_auto_skeleton_budgets(self, n_files: int, total_budget: int) -> list[int]:
+        if n_files <= 0:
+            return []
+        if n_files == 1:
+            return [total_budget]
+        if n_files == 2:
+            first = int(total_budget * 0.6)
+            return [first, total_budget - first]
+
+        if n_files == 3:
+            first = int(total_budget * 0.5)
+            second = int(total_budget * 0.3)
+            return [first, second, total_budget - first - second]
+
+        # Keep top-3 priority, distribute the remainder uniformly.
+        first = int(total_budget * 0.5)
+        second = int(total_budget * 0.3)
+        third = int(total_budget * 0.15)
+        remaining = max(0, total_budget - first - second - third)
+        tail_count = n_files - 3
+        per_tail = remaining // tail_count if tail_count else 0
+        budgets = [first, second, third] + [per_tail] * tail_count
+        diff = total_budget - sum(budgets)
+        if diff:
+            budgets[-1] += diff
+        return budgets
+
+    def _query_tokens(self, query: str) -> set[str]:
+        return {token.lower() for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]{1,}", query)}
+
+    def _symbol_rank_key(self, symbol: dict[str, Any], query_tokens: set[str]) -> tuple[int, int, int]:
+        name = str(symbol.get("name") or "")
+        lowered_name = name.lower()
+        overlap = sum(1 for token in query_tokens if token in lowered_name)
+        kind = str(symbol.get("kind") or "")
+        kind_priority = {"class": 4, "function": 3, "method": 2}.get(kind, 1)
+        span = max(0, int(symbol.get("end", 0) or 0) - int(symbol.get("start", 0) or 0))
+        return overlap, kind_priority, span
+
+    def _is_symbol_match(self, symbol: dict[str, Any], query_tokens: set[str]) -> bool:
+        if not query_tokens:
+            return False
+        name = str(symbol.get("name") or "").lower()
+        return any(token in name for token in query_tokens)
+
+    def _format_symbol_preview(self, symbol: dict[str, Any], *, include_doc: bool = False) -> str:
+        preview, _ = self._format_symbol_preview_with_flag(symbol, include_doc=include_doc)
+        return preview
+
+    def _format_symbol_preview_with_flag(self, symbol: dict[str, Any], *, include_doc: bool) -> tuple[str, bool]:
+        name = self._clean_preview_text(str(symbol.get("name") or ""))
+        kind = self._clean_preview_text(str(symbol.get("kind") or "symbol"))
+        start = int(symbol.get("start", 0) or 0)
+        end = int(symbol.get("end", 0) or 0)
+        base = f"{name}({kind})[L{start}-L{end}]"
+        if self.config.auto_skeleton_include_signature:
+            signature = self._clean_preview_text(str(symbol.get("signature") or ""))
+            if signature:
+                base = f"{base}:{signature}"
+        if include_doc:
+            doc = self._clean_preview_text(str(symbol.get("doc_first_sentence") or ""))
+            if doc:
+                base = f"{base}: {doc}"
+        max_len = 180 if include_doc else 140
+        if len(base) > max_len:
+            return base[: max_len - 3] + "...", True
+        return base, False
+
+    def _format_glimpse_line(self, symbol: dict[str, Any]) -> str:
+        name = str(symbol.get("name") or "").strip()
+        kind = str(symbol.get("kind") or "symbol").strip().lower()
+        short_name = name.rsplit(".", 1)[-1] if name else "<unknown>"
+        if kind in {"function", "method"}:
+            return f"def {short_name}(...):"
+        if kind == "class":
+            return f"class {short_name}:"
+        return f"{kind} {short_name}"
+
+    def _build_entity_id(self, path: str, symbol_name: str) -> str:
+        clean_path = str(path or "").strip()
+        clean_symbol = str(symbol_name or "").strip()
+        return f"{clean_path}:{clean_symbol}" if clean_path and clean_symbol else clean_path
+
+    def _build_entity_payload(self, *, path: str, symbol: dict[str, Any], preview: str) -> dict[str, Any]:
+        name = str(symbol.get("name") or "")
+        return {
+            "entity_id": self._build_entity_id(path, name),
+            "name": name,
+            "kind": str(symbol.get("kind") or ""),
+            "start": int(symbol.get("start", 0) or 0),
+            "end": int(symbol.get("end", 0) or 0),
+            "preview": str(preview or ""),
+        }
+
+    def _build_coverage_candidates(
+        self,
+        *,
+        path: str,
+        anchors: list[dict[str, Any]],
+        glimpses: list[dict[str, Any]],
+        symbols: list[dict[str, Any]],
+        call_graph: dict[str, list[str]],
+        reverse_graph: dict[str, list[str]],
+        limit: int,
+    ) -> list[str]:
+        local_to_full: dict[str, str] = {}
+        for symbol in symbols:
+            full_name = str(symbol.get("name") or "").strip()
+            if not full_name:
+                continue
+            local_name = full_name.rsplit(".", 1)[-1]
+            if local_name not in local_to_full:
+                local_to_full[local_name] = full_name
+
+        selected: list[str] = []
+        seen: set[str] = set()
+
+        def add_symbol_name(raw_name: str) -> None:
+            raw = str(raw_name or "").strip()
+            if not raw:
+                return
+            resolved = local_to_full.get(raw, raw)
+            entity_id = self._build_entity_id(path, resolved)
+            if not entity_id or entity_id in seen:
+                return
+            seen.add(entity_id)
+            selected.append(entity_id)
+
+        for symbol in anchors:
+            add_symbol_name(str(symbol.get("name") or ""))
+
+        for symbol in anchors:
+            lookup = str(symbol.get("name") or "").rsplit(".", 1)[-1]
+            for callee in call_graph.get(lookup, []):
+                add_symbol_name(callee)
+            for caller in reverse_graph.get(lookup, []):
+                add_symbol_name(caller)
+
+        for symbol in glimpses:
+            add_symbol_name(str(symbol.get("name") or ""))
+
+        if not selected:
+            for symbol in symbols:
+                add_symbol_name(str(symbol.get("name") or ""))
+                if len(selected) >= limit:
+                    break
+        return selected[:limit]
+
+    def _format_call_relations_tree(
+        self,
+        *,
+        symbol_name: str,
+        call_graph: dict[str, list[str]],
+        reverse_graph: dict[str, list[str]],
+    ) -> str:
+        lookup = symbol_name.rsplit(".", 1)[-1] if "." in symbol_name else symbol_name
+        callees = call_graph.get(lookup, [])
+        callers = reverse_graph.get(lookup, [])
+        if not callees and not callers:
+            return ""
+        parts: list[str] = []
+        if callees:
+            parts.append(f"invokes -> {', '.join(callees)}")
+        if callers:
+            parts.append(f"invoked-by <- {', '.join(callers)}")
+        return " | ".join(parts)
+
+    def _join_with_budget(self, items: list[str], budget_chars: int) -> tuple[str, int]:
+        if budget_chars <= 0 or not items:
+            return "", 0
+        selected: list[str] = []
+        current = 0
+        for item in items:
+            if not item:
+                continue
+            extra = len(item) + (2 if selected else 0)
+            if current + extra > budget_chars:
+                break
+            selected.append(item)
+            current += extra
+        return ", ".join(selected), len(selected)
+
+    def _clean_preview_text(self, text: str) -> str:
+        return " ".join(text.split())
+
+    def _candidate_exists(self, repo_root: Path, relative_path: str) -> bool:
+        if not relative_path:
+            return False
+        candidate = (repo_root / relative_path).resolve()
+        try:
+            candidate.relative_to(repo_root)
+        except ValueError:
+            return False
+        return candidate.is_file()
+
+    def _repo_fingerprint(self, repo_path: Path) -> str:
+        resolved = str(repo_path.resolve())
+        return hashlib.sha1(resolved.encode("utf-8")).hexdigest()
+
+    def _load_meta(self, meta_path: Path) -> dict[str, Any]:
+        if not meta_path.exists():
+            return {}
+        try:
+            return json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _check_meta_compatibility(
+        self,
+        meta: dict[str, Any],
+        *,
+        repo_dir: str,
+        repo_slug: str,
+        commit: str,
+        repo_fingerprint: str,
+    ) -> tuple[bool, str]:
+        if not meta:
+            if self.config.index_validation_mode == "static":
+                return True, "legacy_no_meta"
+            return False, "meta_missing"
+        if self.config.index_validation_mode == "strict" and str(meta.get("index_version") or "") != _INDEX_VERSION:
+            return False, "index_version_mismatch"
+        meta_repo_dir = str(meta.get("repo_dir") or "")
+        if meta_repo_dir and meta_repo_dir != repo_dir:
+            return False, "repo_dir_mismatch"
+        meta_repo_slug = str(meta.get("repo_slug") or "")
+        if meta_repo_slug and meta_repo_slug != repo_slug:
+            return False, "repo_slug_mismatch"
+        if self.config.index_validation_mode == "strict":
+            if str(meta.get("repo_fingerprint") or "") != repo_fingerprint:
+                return False, "repo_fingerprint_mismatch"
+            base_commit = str(meta.get("base_commit") or "")
+            if not base_commit:
+                return False, "base_commit_missing"
+            if base_commit != commit:
+                return False, "base_commit_mismatch"
+        meta_provider = str(meta.get("embedding_provider") or "")
+        if meta_provider and meta_provider != self.config.embedding_provider:
+            return False, "embedding_provider_mismatch"
+        meta_model = str(meta.get("embedding_model") or "")
+        if meta_model and meta_model != self.config.embedding_model:
+            return False, "embedding_model_mismatch"
+        meta_chunker = str(meta.get("chunker") or "")
+        if meta_chunker and meta_chunker != self.config.chunker:
+            return False, "chunker_mismatch"
+        if "chunk_size" in meta or "overlap" in meta:
+            try:
+                chunk_size = int(meta.get("chunk_size"))
+                overlap = int(meta.get("overlap"))
+            except (TypeError, ValueError):
+                return False, "chunk_params_invalid"
+            if chunk_size != self.config.chunk_size or overlap != self.config.overlap:
+                return False, "chunk_params_mismatch"
+        if self.config.index_validation_mode == "strict" and str(meta.get("aggregation") or "") != self.config.aggregation:
+            return False, "aggregation_mismatch"
+        return True, "ok"
+
+    def _read_only_error(self, *, index_dir: Path, reason: str, repo_slug: str, commit: str) -> RuntimeError:
+        message = (
+            "reponav_search index reuse required "
+            "(index_build_policy=read_only), but no compatible prebuilt index is available.\n"
+            f"reason={reason}\n"
+            f"repo_slug={repo_slug}\n"
+            f"base_commit={commit}\n"
+            f"index_dir={index_dir}\n"
+            "Set index_build_policy=auto to allow rebuilding, or prebuild a compatible index."
+        )
+        return RuntimeError(message)
+
+    def _get_or_build_index(
+        self,
+        *,
+        repo_path: Path,
+        repo_dir: str,
+        repo_slug: str,
+        commit: str,
+        repo_fingerprint: str,
+    ) -> tuple[FileRepoNavIndex, dict[str, Any]]:
+        embedder_id = sanitize_id(f"{self.config.embedding_provider}_{self.config.embedding_model}")
+        safe_repo = sanitize_id(repo_slug or repo_dir)
+        safe_commit = sanitize_id(commit)
+        roots: list[Path] = [self.index_root]
+        dense_child = self.index_root / "dense_index_llamaindex_code"
+        if dense_child.exists():
+            roots.insert(0, dense_child)
+        resolved_roots: list[Path] = []
+        seen_roots: set[Path] = set()
+        for root in roots:
+            resolved = root.resolve()
+            if resolved in seen_roots:
+                continue
+            seen_roots.add(resolved)
+            resolved_roots.append(resolved)
+
+        primary_root = resolved_roots[0] if resolved_roots else self.index_root
+        index_dir = primary_root / _INDEX_VERSION / safe_repo / safe_commit / embedder_id
+        candidates: list[Path] = []
+        for root in resolved_roots:
+            candidates.extend(
+                [
+                    root / _INDEX_VERSION / safe_repo / safe_commit / embedder_id,
+                    root / _INDEX_VERSION / safe_repo / embedder_id,
+                    root / safe_repo / safe_commit / embedder_id,
+                    root / safe_repo,
+                ]
+            )
+            if repo_dir and sanitize_id(repo_dir) != safe_repo:
+                repo_dir_safe = sanitize_id(repo_dir)
+                candidates.extend(
+                    [
+                        root / _INDEX_VERSION / repo_dir_safe / safe_commit / embedder_id,
+                        root / _INDEX_VERSION / repo_dir_safe / embedder_id,
+                        root / repo_dir_safe / safe_commit / embedder_id,
+                        root / repo_dir_safe,
+                    ]
+                )
+        candidate_dirs: list[Path] = []
+        seen_dirs: set[Path] = set()
+        for candidate in candidates:
+            resolved = candidate.resolve()
+            if resolved in seen_dirs:
+                continue
+            seen_dirs.add(resolved)
+            candidate_dirs.append(resolved)
+        diagnostics: dict[str, Any] = {
+            "index_dir": str(index_dir),
+            "index_status": "",
+            "compat_reason": "",
+        }
+        for candidate in candidate_dirs:
+            cache_key = (candidate, commit)
+            if cache_key in self._index_cache:
+                diagnostics["index_status"] = "cache_hit"
+                diagnostics["compat_reason"] = "cached"
+                diagnostics["index_dir"] = str(candidate)
+                return self._index_cache[cache_key], diagnostics
+
+        mismatch_reasons: list[tuple[Path, str]] = []
+        for candidate in candidate_dirs:
+            embeddings_path = candidate / "embeddings.pt"
+            metadata_path = candidate / "metadata.jsonl"
+            meta_path = candidate / "meta.json"
+            if not (embeddings_path.exists() and metadata_path.exists()):
+                continue
+            meta = self._load_meta(meta_path)
+            compatible, reason = self._check_meta_compatibility(
+                meta,
+                repo_dir=repo_dir,
+                repo_slug=repo_slug,
+                commit=commit,
+                repo_fingerprint=repo_fingerprint,
+            )
+            diagnostics["compat_reason"] = reason
+            if compatible:
+                index = self._load_index(
+                    embeddings_path,
+                    metadata_path,
+                    meta_path,
+                    repo_dir,
+                    repo_slug,
+                    commit,
+                    repo_fingerprint,
+                    meta=meta,
+                )
+                cache_key = (candidate, commit)
+                self._index_cache[cache_key] = index
+                diagnostics["index_status"] = "disk_hit"
+                diagnostics["index_dir"] = str(candidate)
+                return index, diagnostics
+            mismatch_reasons.append((candidate, reason))
+
+        if self.config.index_build_policy == "read_only":
+            if mismatch_reasons:
+                candidate, reason = mismatch_reasons[0]
+                raise self._read_only_error(index_dir=candidate, reason=reason, repo_slug=repo_slug, commit=commit)
+            diagnostics["compat_reason"] = "index_missing"
+            raise self._read_only_error(
+                index_dir=index_dir,
+                reason=diagnostics["compat_reason"],
+                repo_slug=repo_slug,
+                commit=commit,
+            )
+
+        embeddings_path = index_dir / "embeddings.pt"
+        metadata_path = index_dir / "metadata.jsonl"
+        meta_path = index_dir / "meta.json"
+        index_dir.mkdir(parents=True, exist_ok=True)
+        index = self._build_index(
+            repo_path=repo_path,
+            repo_dir=repo_dir,
+            repo_slug=repo_slug,
+            commit=commit,
+            repo_fingerprint=repo_fingerprint,
+            embeddings_path=embeddings_path,
+            metadata_path=metadata_path,
+            meta_path=meta_path,
+        )
+        self._index_cache[(index_dir, commit)] = index
+        diagnostics["index_status"] = "rebuilt"
+        diagnostics["compat_reason"] = mismatch_reasons[0][1] if mismatch_reasons else "index_missing"
+        return index, diagnostics
+
+    def _build_index(
+        self,
+        repo_path: Path,
+        repo_dir: str,
+        repo_slug: str,
+        commit: str,
+        repo_fingerprint: str,
+        embeddings_path: Path,
+        metadata_path: Path,
+        meta_path: Path,
+    ) -> FileRepoNavIndex:
+        chunks = self._collect_chunks(repo_path)
+        if not chunks:
+            torch = __import__("torch")
+            embeddings = torch.empty((0, 0))
+            metadata = []
+        else:
+            texts = [chunk.text for chunk in chunks]
+            embeddings = self.embedder.embed(texts)
+            metadata = [self._chunk_to_meta(chunk) for chunk in chunks]
+
+        self._save_index(
+            embeddings=embeddings,
+            metadata=metadata,
+            embeddings_path=embeddings_path,
+            metadata_path=metadata_path,
+            meta_path=meta_path,
+            repo_dir=repo_dir,
+            repo_slug=repo_slug,
+            commit=commit,
+            repo_fingerprint=repo_fingerprint,
+        )
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        return FileRepoNavIndex(embeddings, metadata, meta)
+
+    def _collect_chunks(self, repo_path: Path) -> list[Chunk]:
+        chunks: list[Chunk] = []
+        for path in self._iter_repo_files(repo_path):
+            language = _EXT_LANGUAGE.get(path.suffix.lower())
+            if language is None:
+                continue
+            text = self._read_file(path)
+            if text is None:
+                continue
+            rel_path = path.relative_to(repo_path).as_posix()
+            chunks.extend(self.chunker.chunk_file(rel_path, text, language))
+        return chunks
+
+    def _iter_repo_files(self, repo_path: Path) -> list[Path]:
+        git_dir = repo_path / ".git"
+        if git_dir.exists():
+            try:
+                result = subprocess.run(
+                    ["git", "-C", str(repo_path), "ls-files"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                files = [repo_path / line for line in result.stdout.splitlines() if line.strip()]
+                return [path for path in files if path.is_file()]
+            except subprocess.SubprocessError:
+                pass
+        return [path for path in repo_path.rglob("*") if path.is_file()]
+
+    def _read_file(self, path: Path) -> str | None:
+        try:
+            if path.stat().st_size > self.config.max_file_size:
+                return None
+            return path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+
+    def _chunk_to_meta(self, chunk: Chunk) -> dict[str, Any]:
+        return {
+            "file_path": chunk.path,
+            "start_line": chunk.start_line,
+            "end_line": chunk.end_line,
+            "language": chunk.language,
+        }
+
+    def _save_index(
+        self,
+        embeddings,
+        metadata: list[dict[str, Any]],
+        embeddings_path: Path,
+        metadata_path: Path,
+        meta_path: Path,
+        repo_dir: str,
+        repo_slug: str,
+        commit: str,
+        repo_fingerprint: str,
+    ) -> None:
+        torch = __import__("torch")
+        torch.save(embeddings, embeddings_path)
+        with metadata_path.open("w", encoding="utf-8") as handle:
+            for item in metadata:
+                handle.write(json.dumps(item, ensure_ascii=True) + "\n")
+        meta = {
+            "index_version": _INDEX_VERSION,
+            "repo_dir": repo_dir,
+            "repo_slug": repo_slug,
+            "base_commit": commit,
+            "repo_fingerprint": repo_fingerprint,
+            "embedding_provider": self.config.embedding_provider,
+            "embedding_model": self.config.embedding_model,
+            "chunker": self.config.chunker,
+            "chunk_size": self.config.chunk_size,
+            "overlap": self.config.overlap,
+            "aggregation": self.config.aggregation,
+            "aggregation_alpha": self.config.aggregation_alpha,
+        }
+        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    def _load_index(
+        self,
+        embeddings_path: Path,
+        metadata_path: Path,
+        meta_path: Path,
+        repo_dir: str,
+        repo_slug: str,
+        commit: str,
+        repo_fingerprint: str,
+        *,
+        meta: dict[str, Any] | None = None,
+    ) -> FileRepoNavIndex:
+        torch = __import__("torch")
+        embeddings = torch.load(embeddings_path, map_location="cpu")
+        metadata = []
+        with metadata_path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                metadata.append(json.loads(line))
+        if meta is None:
+            if meta_path.exists():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            else:
+                meta = {
+                    "index_version": _INDEX_VERSION,
+                    "repo_dir": repo_dir,
+                    "repo_slug": repo_slug,
+                    "base_commit": commit,
+                    "repo_fingerprint": repo_fingerprint,
+                    "embedding_provider": self.config.embedding_provider,
+                    "embedding_model": self.config.embedding_model,
+                    "chunker": self.config.chunker,
+                    "chunk_size": self.config.chunk_size,
+                    "overlap": self.config.overlap,
+                    "aggregation": self.config.aggregation,
+                    "aggregation_alpha": self.config.aggregation_alpha,
+                }
+        if not meta:
+            meta = {
+                "index_version": _INDEX_VERSION,
+                "repo_dir": repo_dir,
+                "repo_slug": repo_slug,
+                "base_commit": commit,
+                "repo_fingerprint": repo_fingerprint,
+                "embedding_provider": self.config.embedding_provider,
+                "embedding_model": self.config.embedding_model,
+                "chunker": self.config.chunker,
+                "chunk_size": self.config.chunk_size,
+                "overlap": self.config.overlap,
+                "aggregation": self.config.aggregation,
+                "aggregation_alpha": self.config.aggregation_alpha,
+            }
+        return FileRepoNavIndex(embeddings, metadata, meta)

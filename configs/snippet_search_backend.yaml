@@ -1,0 +1,14 @@
+chunker: sliding
+chunk_size: 800
+overlap: 200
+embedding_provider: local
+embedding_model: artifacts/models/CodeRankEmbed
+embedding_batch_size: 64
+embedding_max_length: 4096
+embedding_device: cpu
+trust_remote_code: true
+index_root: artifacts/indexes/snippet_search
+max_file_size: 524288
+index_validation_mode: static
+index_build_policy: auto
+

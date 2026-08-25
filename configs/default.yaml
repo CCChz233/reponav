@@ -1,0 +1,50 @@
+run:
+  mode: bash
+  tools_prompt: neutral
+  workers: 1
+  slice: ""
+  filter: ""
+  shuffle: false
+  shuffle_seed: 42
+  skip_missing: false
+  redo_existing: false
+  output_dir: ""
+  image: locbench-reponav:latest
+  method: ""
+  agent_config: ""
+  tool_config: ""
+  keep_worktrees: false
+  worktrees_mode: ephemeral
+  worktrees_gc_hours: 24
+  topk_blocks: 50
+  topk_files: 10
+  topk_modules: 10
+  topk_entities: 50
+  filters: ""
+  mapper_type: ast
+  graph_index_dir: ""
+  force_rebuild: false
+
+model:
+  model_class: chatanywhere
+  model_name: deepseek-v3.2
+  model_kwargs: {}
+
+paths:
+  dataset_root: data/Loc-Bench_V1_dataset.jsonl
+  repos_root: data/repos
+  indexes_root: artifacts/indexes
+  model_root: artifacts/models/CodeRankEmbed
+  worktrees_root: worktrees
+  output_root: results/locbench
+  output_model_name: local-model
+  embedding_device: cpu
+
+pricing:
+  models: {}
+
+billing:
+  mode: auto
+
+env: {}
+

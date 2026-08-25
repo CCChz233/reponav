@@ -1,0 +1,25 @@
+.DS_Store
+.env
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.tox/
+.nox/
+build/
+dist/
+.vscode/
+.idea/
+
+# Local benchmark artifacts. Do not commit benchmark data, indexes, model weights, or trajectories.
+data/
+artifacts/
+results/
+worktrees/
+*.traj.json
+loc_outputs_*.jsonl

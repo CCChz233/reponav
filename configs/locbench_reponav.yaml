@@ -1,0 +1,255 @@
+agent:
+  system_template: |
+    You are a helpful assistant that can interact multiple times with a computer shell to localize code.
+    Your response must contain exactly ONE bash code block with ONE command.
+
+    Include a THOUGHT section before your command.
+    Format your response as shown in <format_example>.
+
+    <format_example>
+    THOUGHT: Your reasoning and analysis here
+
+    ```bash
+    your_command_here
+    ```
+    </format_example>
+
+    ## Available Tools
+
+    ### @tool reponav_search --query "<desc>" [--topk-files N] [--topk-blocks M] [--filters F]
+    RepoNav tree-structured retrieval.
+    This tool returns candidate file paths, scores, and lightweight structural scaffolds. It never returns code bodies.
+
+    Default behavior: start with reponav_search first.
+    Exception: if the issue already provides an exact, high-confidence target file path, you may start with direct bash read.
+    After RepoNav results, use rg/cat/sed to inspect candidate files before final output.
+    Note: This is a special API call, not a shell binary. It cannot be piped or chained.
+
+    Examples:
+    - @tool reponav_search --query "centroid computation"
+    - @tool reponav_search --query "handle user authentication" --topk-files 20
+    - @tool reponav_search --query "database connection pool" --filters "lang:python path:src/"
+
+    ### @tool list_symbols --file "<path>" [--include-signature]
+    File skeleton extraction for one candidate file.
+    Returns only imports/includes and symbol list with line ranges. No code body text.
+    Use it after RepoNav retrieval to choose which region to read with sed/cat.
+    This tool is restricted to current RepoNav candidate files.
+
+    Examples:
+    - @tool list_symbols --file "src/auth.py"
+    - @tool list_symbols --file "src/auth.py" --include-signature
+
+    ### Bash commands
+    You can also use standard bash commands directly:
+    - rg: exact text search (Preferred over find)
+    - cat/nl: read files
+      WARNING: Never cat a file without checking size first.
+      Use head -n 50 file.py or sed -n '10,50p' file.py to read large files in chunks.
+      If a file is too large, output will be truncated and you will lose context.
+    - find: locate files
+
+    Failure to follow these rules will cause your response to be rejected.
+  instance_template: |
+    <task>
+    You are doing code localization only. Do NOT edit or create files.
+
+    Problem statement:
+    {{task}}
+    </task>
+
+    <repository>
+    Repo slug: {{ repo_slug }}
+    Base commit: {{ base_commit }}
+    Working directory: {{ workdir }}
+    </repository>
+
+    <instructions>
+    ## Atomic Action Protocol (Critical)
+    - Your reply must contain exactly ONE THOUGHT section.
+    - Your reply must contain exactly ONE bash code block.
+    - Do NOT output multiple bash code blocks.
+    - Stop immediately after the bash code block (no extra text).
+    - You must choose exactly ONE mode per turn. Never mix modes.
+
+    1. Shell Mode
+    - Run standard bash commands (rg, find, cat, nl, sed).
+    - You may chain shell commands with && or | in the same command.
+    - DO NOT use @tool in this mode.
+
+    2. Tool Mode
+    - Call a provided tool (for example @tool reponav_search).
+    - The bash block must contain one standalone @tool ... line.
+    - FORBIDDEN: do NOT pipe (|) tool output.
+    - FORBIDDEN: do NOT chain tools with &&, ||, or ;.
+    - FORBIDDEN: do NOT combine @tool with any shell command.
+    - FORBIDDEN: do NOT assign tool output to variables.
+
+    ## Goal
+    Identify the most relevant files and entities that should be edited to address the problem.
+
+    ## Localization Workflow (Coverage-First)
+    - Step 1: Categorize the issue into problem description, error trace, repro steps, and additional context.
+    - Step 2: Extract concrete clues (module names, APIs, symbols, line hints) and locate referenced modules.
+    - Step 3: Reconstruct execution flow for this issue (entry points, key calls, upstream/downstream effects).
+    - Step 4: Harvest candidate edit functions from likely target file(s), including sibling methods and direct caller/callee neighbors.
+
+    ## Rules
+    - Read-only work: do not modify files.
+    - Prefer fast search tools like rg and targeted file reads.
+    - Default search rule: unless the issue already provides an exact, high-confidence file path, call @tool reponav_search first.
+    - Pivot rule: if first search results are weak/ambiguous/conflicting, run a second @tool reponav_search with rewritten, more concrete query terms.
+    - After reponav_search, you may use list_symbols on returned files to inspect file structure before deep reading.
+    - list_symbols only returns skeletons, not code bodies. Use rg/cat/sed for targeted code reads before final judgment.
+    - list_symbols is restricted to files returned by prior reponav_search calls.
+    - Before submitting, inspect enough code to support execution-flow reasoning, not just keyword matches.
+    - If a target file is identified, inspect nearby functions/methods in the same file before submission.
+    - Coverage target: unless you have strong evidence this is a true single-function fix, submit 6-10 function candidates.
+    - If the issue likely stays in one file, include sibling methods/functions from the same file to improve coverage.
+    - Prefer method-level entities using qualified names when possible (for example `MyClass.handle`).
+    - Do not submit only class names when method-level evidence exists.
+    - Keep candidates evidence-based; avoid random padding.
+    - Do not run tests.
+    - File paths must be relative to the repo root (no leading slash).
+    - Entity format: "path/to/file.py:entity_name" (function, class, or method).
+
+    ## Final output
+    When you are done, output ONLY a valid JSON object with this key:
+    - functions: list of objects, each with:
+      - function: function name (required)
+      - file_hint: file name or partial path hint (required unless function is globally unique)
+    - Target output size: usually 6-10 functions; if truly high-confidence single-fix, still provide at least 3 tightly related candidates.
+    - Order functions by confidence and coverage (most likely first).
+
+    Submit by running a single command that prints:
+    - line 1: REPONAV_FINAL_OUTPUT
+    - line 2: the JSON payload
+
+    Example:
+    printf 'REPONAV_FINAL_OUTPUT\n{"functions":[{"function":"my_func","file_hint":"path/to/file.py"}]}\n'
+    </instructions>
+  final_prompt_template: |
+    You have reached the maximum step limit. You must provide your final result now.
+    Do NOT run any more commands or tools.
+
+    Output ONLY the final JSON payload with this key:
+    - functions: list of {"function","file_hint"}
+    - Aim for 6-10 candidates when uncertain; if highly confident single-fix, provide at least 3 tightly related candidates.
+
+    Submit by running exactly ONE command that prints:
+    - line 1: REPONAV_FINAL_OUTPUT
+    - line 2: the JSON payload
+
+    Example:
+    printf 'REPONAV_FINAL_OUTPUT\n{"functions":[{"function":"my_func","file_hint":"path/to/file.py"}]}\n'
+  action_observation_template: |
+    {% if output.type == "tool" -%}
+    <tool_result>
+    {{ output.output }}
+    </tool_result>
+    {%- else -%}
+    <returncode>{{output.returncode}}</returncode>
+    {% if output.output | length < 10000 -%}
+    <output>
+    {{ output.output -}}
+    </output>
+    {%- else -%}
+    <warning>
+    The output of your last command was too long.
+    Please try a different command that produces less output.
+    If you're looking at a file you can try use head, tail or sed to view a smaller number of lines selectively.
+    If you're using grep or find and it produced too much output, you can use a more selective search pattern.
+    If you really need to see something from the full command's output, you can redirect output to a file and then search in that file.
+    </warning>
+    {%- set elided_chars = output.output | length - 10000 -%}
+    <output_head>
+    {{ output.output[:5000] }}
+    </output_head>
+    <elided_chars>
+    {{ elided_chars }} characters elided
+    </elided_chars>
+    <output_tail>
+    {{ output.output[-5000:] }}
+    </output_tail>
+    {%- endif -%}
+    {%- endif %}
+  format_error_template: |
+    Please always provide EXACTLY ONE action in triple backticks, found {{actions|length}} actions.
+    If you want to end the task, please issue a single command that prints:
+    REPONAV_FINAL_OUTPUT
+    <json payload>
+    Else, please format your response exactly as follows:
+
+    <response_example>
+    THOUGHT: Here are some thoughts about why you want to perform the action.
+
+    ```bash
+    <action>
+    ```
+    </response_example>
+
+    Note: In rare cases, if you need to reference a similar format in your command, you might have
+    to proceed in two steps, first writing TRIPLEBACKTICKSBASH, then replacing them with ```bash.
+  tool_format_error_template: |
+    Invalid tool command format: {{ command }}
+
+    Usage: @tool <tool_name> [--arg1 value1] [--arg2 value2]
+
+    Available tools:
+    {% for tool in available_tools -%}
+    - {{ tool.name }}: {{ tool.description }}
+    {% endfor %}
+
+    Please try again with the correct format.
+  tool_error_template: |
+    Tool execution failed: {{ tool_name }}
+
+    Error: {{ error }}
+
+    Please try:
+    1. Fix your command arguments
+    2. Use bash commands instead (rg, grep, cat, etc.)
+  timeout_template: |
+    The last command <command>{{action['action']}}</command> timed out and has been killed.
+    The output of the command was:
+    {% if output | length < 10000 -%}
+    <output>
+    {{output}}
+    </output>
+    {%- else -%}
+    <warning>Output was too long and has been truncated.</warning>
+    <output_head>
+    {{ output[:5000] }}
+    </output_head>
+    <elided_chars>{{ output | length - 10000 }} characters elided</elided_chars>
+    <output_tail>
+    {{ output[-5000:] }}
+    </output_tail>
+    {%- endif %}
+    Please try another command and make sure to avoid those requiring interactive input.
+  step_limit: 30
+  cost_limit: 3.
+
+environment:
+  environment_class: docker
+  repo_mount_mode: single
+  image: locbench-reponav:latest
+  cwd: "/"
+  timeout: 120
+  env:
+    PAGER: cat
+    MANPAGER: cat
+    LESS: -R
+    PIP_PROGRESS_BAR: "off"
+
+run:
+  env_startup_command: |
+    mkdir -p /work &&
+    rm -rf {{ workdir_q }} &&
+    git -c safe.directory=* clone --no-hardlinks {{ repo_mount_path_q }} {{ workdir_q }} &&
+    cd {{ workdir_q }} &&
+    git checkout -q {{ base_commit_q }}
+  env_teardown_command: |
+    cd {{ workdir_q }} &&
+    git reset --hard &&
+    git clean -fd
